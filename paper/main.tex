@@ -1,0 +1,384 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{algorithm}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Asymmetric Curriculum Adversarial Training for Robust Network Intrusion Detection}
+
+\author{\IEEEauthorblockN{Nazareth Remedios}
+\IEEEauthorblockA{\textit{M.Tech IT (Information Security)} \\
+\textit{K. J. Somaiya School of Engineering, Somaiya Vidyavihar University}\\
+Mumbai, India \\
+nazareth.r@somaiya.edu}}
+
+\maketitle
+
+\begin{abstract}
+Adversarial training is the most widely used defence for machine-learning network intrusion detection systems (NIDS), yet it is usually borrowed unchanged from computer vision: every feature of every flow, benign or malicious, is perturbed. We argue that this mismatches the evasion threat model, in which an attacker controls only its own malicious traffic, and we propose \emph{Asymmetric Curriculum Adversarial Training} (ACAT), which generates adversarial examples only for malicious flows while keeping a clean-loss term and a budget curriculum. We also study ACAT-FP, a variant restricted to the non-functional features of each attack class. On NSL-KDD, with three seeds and an attack implementation validated against IBM's Adversarial Robustness Toolbox, we compare ACAT with standard training, FGSM-AT, PGD-AT, TRADES and two classical detectors under unconstrained white-box, functionality-preserving and black-box transfer attacks. ACAT achieves the best clean accuracy (80.51\%) and F1 (80.71\%), the highest detection rate under functionality-preserving evasion (69.66\% vs 65.99\% for PGD-AT at $\epsilon=0.1$) and under transfer attacks (78.6\% vs 63.4\%), with all gains over PGD-AT significant ($p<0.05$). Symmetric methods are more robust to unconstrained attacks but nearly eliminate detection of rare R2L and U2R intrusions, which ACAT preserves. Ablations show that asymmetry, rather than the feature mask or the curriculum, drives the improvement, and expose ACAT's limitation: adversarial manipulation of benign traffic can raise false alarms.
+\end{abstract}
+
+\begin{IEEEkeywords}
+adversarial machine learning, adversarial training, network intrusion detection, robustness, evasion attacks, functionality-preserving attacks, NSL-KDD
+\end{IEEEkeywords}
+
+%==========================================================================
+\section{Introduction}
+%==========================================================================
+Machine-learning-based network intrusion detection systems (NIDS) are now a standard layer of enterprise and IoT defence because they can generalise beyond fixed signatures and flag previously unseen malicious flows~\cite{wang2023commsurvey,alotaibi2023survey}. The same statistical machinery that makes them attractive also makes them fragile: a detector that is highly accurate on benign and malicious traffic can be pushed across its decision boundary by a small, deliberately chosen change to the input features, an \emph{adversarial example}~\cite{goodfellow2015fgsm}. In a security setting this is not an academic curiosity; the adversary is, by definition, the party that controls the malicious traffic, and a successful evasion means an attack that goes unreported~\cite{apruzzese2022modeling,ennaji2025challenges}.
+
+Adversarial training, which augments the training objective with worst-case perturbed inputs~\cite{madry2018pgd}, is the most widely reported empirical defence and has been adopted for NIDS in many recent works~\cite{vitorino2023realism,heydari2025advnn,zhu2026stsat,awad2025ensemble,han2025ppatf}. However, most of these studies import the computer-vision recipe unchanged: every feature may move by up to $\epsilon$ in $L_\infty$ norm, benign and malicious samples are perturbed alike, and robustness is reported against the same unconstrained attack. Network traffic is not an image. One-hot protocol and service indicators cannot take fractional values, binary flags cannot be half-set, and---critically---an attacker cannot alter the features that \emph{implement} the attack without destroying it (a SYN flood that stops flooding is no longer a DoS)~\cite{lin2022idsgan,mccarthy2022functionality,vitorino2023sok}. Several authors have shown that ignoring these constraints yields adversarial examples that are infeasible in practice~\cite{debicha2023advbot,sheatsley2022adversarial,chernikova2022fence,sharon2022tantra}, and that hardening against unrealistic examples transfers only partially to realistic ones~\cite{dyrmishi2023empirical}.
+
+This raises a practical question for the defender: \emph{should a NIDS be adversarially trained against the attacker that exists in the image-domain threat model, or against the attacker that can exist on the wire?} Training against the former is expensive in clean accuracy and false alarms---the quantity that drives analyst fatigue in a security operations centre---while the latter is a narrower, more realistic threat.
+
+\textbf{Contributions.} This paper studies adversarial training strategies for a deep NIDS on NSL-KDD~\cite{tavallaee2009nslkdd} and makes the following contributions:
+\begin{enumerate}
+  \item A reproducible, open-source comparison of standard training, FGSM-AT~\cite{wong2020fast}, PGD-AT~\cite{madry2018pgd}, TRADES~\cite{zhang2019trades} and the proposed methods, plus two classical baselines, evaluated with clean, white-box, strong multi-restart and black-box transfer attacks (unconstrained and functionality-preserving) over three random seeds; our attack code is cross-validated against IBM's Adversarial Robustness Toolbox (ART)~\cite{nicolae2018art}.
+  \item \textbf{ACAT}, \emph{Asymmetric Curriculum Adversarial Training}: adversarial examples are generated only for malicious flows---the traffic an evasion adversary actually controls---while benign flows are trained on clean inputs only; the clean loss is retained and the budget follows a linear curriculum. We also propose \textbf{ACAT-FP}, a functionality-preserving variant that further restricts perturbations to the mutable, non-functional features of each attack class, following IDSGAN~\cite{lin2022idsgan}.
+  \item An ablation that isolates the feature mask and the curriculum, paired $t$-tests across seeds and McNemar tests on per-sample decisions. The ablation shows that \emph{asymmetry}, not the feature mask, is the active ingredient: ACAT improves clean accuracy by 2.4 points and realistic-evasion detection by 3.7 points over PGD-AT ($p<0.05$), and it preserves detection of rare R2L/U2R attacks, which symmetric adversarial training suppresses almost completely.
+\end{enumerate}
+Code, notebook, logs and all raw results are available at \url{https://github.com/BrianStone3105/Adversarial-Training-Robust-IDS}.
+
+%==========================================================================
+\section{Background and Theoretical Foundations}
+%==========================================================================
+\subsection{ML-based NIDS and threat model}
+A flow-based NIDS maps a feature vector $\mathbf{x}\in\mathcal{X}\subseteq[0,1]^d$ extracted from a connection record to a label $y\in\{0{=}\text{benign},1{=}\text{malicious}\}$ through a classifier $f_\theta$. We consider an \emph{evasion} adversary at test time: it owns a malicious flow $(\mathbf{x},1)$ and seeks $\mathbf{x}'=\mathbf{x}+\boldsymbol\delta$ such that $f_\theta(\mathbf{x}')=0$ while the flow still carries out the attack. Following~\cite{apruzzese2022modeling,wang2023commsurvey} we distinguish \emph{white-box} adversaries (full gradient access, the worst case used for evaluation) from \emph{black-box} adversaries that craft $\mathbf{x}'$ on a surrogate model and rely on transferability~\cite{zhang2025eta,sharma2024systematic}.
+
+\subsection{Adversarial examples and gradient attacks}
+For a loss $\mathcal{L}$ (cross-entropy) and budget $\epsilon$, the untargeted adversarial example solves
+\begin{equation}
+\begin{aligned}
+\mathbf{x}^{\star}&=\arg\max_{\mathbf{x}'\in\mathcal{B}_\epsilon(\mathbf{x})\cap\mathcal{X}}\;\mathcal{L}\big(f_\theta(\mathbf{x}'),y\big),\\
+\mathcal{B}_\epsilon(\mathbf{x})&=\{\mathbf{x}':\|\mathbf{x}'-\mathbf{x}\|_\infty\le\epsilon\}.
+\end{aligned}
+\label{eq:inner}
+\end{equation}
+The \textbf{Fast Gradient Sign Method} (FGSM)~\cite{goodfellow2015fgsm} linearises the loss and takes a single step,
+\begin{equation}
+\mathbf{x}'=\Pi_{\mathcal{X}}\!\left(\mathbf{x}+\epsilon\,\mathrm{sign}\big(\nabla_{\mathbf{x}}\mathcal{L}(f_\theta(\mathbf{x}),y)\big)\right).
+\end{equation}
+\textbf{Projected Gradient Descent} (PGD)~\cite{madry2018pgd} iterates the step with size $\alpha$ from a random start in $\mathcal{B}_\epsilon$:
+\begin{equation}
+\mathbf{x}^{t+1}=\Pi_{\mathcal{B}_\epsilon(\mathbf{x})\cap\mathcal{X}}\!\left(\mathbf{x}^{t}+\alpha\,\mathrm{sign}\big(\nabla_{\mathbf{x}}\mathcal{L}(f_\theta(\mathbf{x}^{t}),y)\big)\right),
+\label{eq:pgd}
+\end{equation}
+where $\Pi$ is the Euclidean projection, which for an $L_\infty$ ball intersected with the unit box reduces to element-wise clipping. PGD with random restarts is the de-facto first-order benchmark attack; we use 20 steps for budget sweeps and 50 steps with restarts as a strong check against gradient masking.
+
+\subsection{Adversarial training}
+Adversarial training replaces empirical risk minimisation with the saddle-point problem of Madry~\emph{et al.}~\cite{madry2018pgd},
+\begin{equation}
+\min_\theta\;\mathbb{E}_{(\mathbf{x},y)\sim\mathcal{D}}\Big[\max_{\boldsymbol\delta\in\Delta}\mathcal{L}\big(f_\theta(\mathbf{x}+\boldsymbol\delta),y\big)\Big],
+\label{eq:minmax}
+\end{equation}
+where the inner maximisation is approximated by $K$-step PGD (\emph{PGD-AT}). By Danskin's theorem the gradient of the outer objective at the inner maximiser is a valid descent direction, which justifies training on the attacked samples. Because PGD-AT costs $K{+}1$ forward/backward passes per sample, \emph{FGSM-AT} with a random start and step $1.25\epsilon$~\cite{wong2020fast} approximates the inner problem with a single step. \textbf{TRADES}~\cite{zhang2019trades} decomposes robust error into natural error plus boundary error and optimises
+\begin{equation}
+\min_\theta\;\mathbb{E}\Big[\mathcal{L}\big(f_\theta(\mathbf{x}),y\big)+\beta\max_{\mathbf{x}'\in\mathcal{B}_\epsilon(\mathbf{x})}\mathrm{KL}\big(f_\theta(\mathbf{x})\,\|\,f_\theta(\mathbf{x}')\big)\Big],
+\end{equation}
+where $\beta$ trades accuracy for robustness. All three methods define $\Delta$ as the full $L_\infty$ ball, i.e., every feature of every sample (benign or malicious) may be perturbed.
+
+\subsection{Domain constraints in network traffic}
+Unlike pixels, NIDS features obey syntactic and semantic constraints~\cite{vitorino2023sok,mccarthy2022functionality,simonetto2022unified}: (a)~\emph{type} constraints (one-hot categorical and binary features); (b)~\emph{range} constraints (rates in $[0,1]$, non-negative counts); (c)~\emph{inter-feature} dependencies (e.g., \texttt{srv\_count}$\le$\texttt{count}); and (d)~\emph{functional} constraints: features that realise the malicious behaviour cannot be changed without neutralising the attack. For NSL-KDD the 41 features form four groups---intrinsic (9), content (13), time-based traffic (9) and host-based traffic (10)---and IDSGAN~\cite{lin2022idsgan} identifies the functional groups per attack class as: DoS = intrinsic + time-based; Probe = intrinsic + time-based + host-based; R2L and U2R = intrinsic + content. A realistic evasion therefore operates on a class-dependent subset of the mutable features.
+
+\subsection{Evaluation metrics}
+With TP, TN, FP, FN counted with "malicious" as positive: Accuracy $=\frac{TP+TN}{N}$; Precision $=\frac{TP}{TP+FP}$; Detection Rate (DR, recall) $=\frac{TP}{TP+FN}$; $F_1=\frac{2PR}{P+R}$; False Alarm Rate (FAR) $=\frac{FP}{FP+TN}$; and ROC-AUC. Under attack we report \emph{robust accuracy} (accuracy on the attacked test set) and, for evasion, the DR on attacked malicious flows and the \emph{evasion rate}, the fraction of malicious flows detected on clean input that become undetected after the attack.
+
+%==========================================================================
+\section{Literature Review}
+%==========================================================================
+We reviewed 30 peer-reviewed studies published between 2022 and 2026, located through Crossref and OpenAlex and verified by DOI. Table~\ref{tab:lit} summarises them; we group the discussion into four themes.
+
+\textbf{Surveys and systematisations.} Wang~\emph{et al.}~\cite{wang2023commsurvey} classify adversarial attacks and defences for DNN-based classifiers in communication systems and networks, separating counter-attack detection from robustness enhancement. Alotaibi and Rassam~\cite{alotaibi2023survey}, Khazane~\emph{et al.}~\cite{khazane2024holistic} (IoT focus) and Ennaji~\emph{et al.}~\cite{ennaji2025challenges} catalogue attacks and defences; McCarthy~\emph{et al.}~\cite{mccarthy2022functionality} specifically review \emph{functionality-preserving} adversarial ML; Vitorino~\emph{et al.}~\cite{vitorino2023sok} define the properties an adversarial flow must satisfy to be realistic; and Winanto and Idris~\cite{winanto2026slr} conduct a PRISMA systematic review of 216 primary studies (2020--2026) of attacks, defences, datasets and open challenges for deep IDS.
+
+\textbf{Attacks and their realism.} IDSGAN~\cite{lin2022idsgan} uses a Wasserstein GAN to rewrite only non-functional NSL-KDD features and evades several black-box detectors. Sheatsley~\emph{et al.}~\cite{sheatsley2022adversarial} show that domain constraints alone do not prevent evasion of NIDS. Apruzzese~\emph{et al.}~\cite{apruzzese2022modeling} model realistic, limited-knowledge adversaries. Adv-Bot~\cite{debicha2023advbot} studies whether evasion remains feasible once the inverse transformation from features back to real botnet traffic is enforced, and TANTRA~\cite{sharon2022tantra} reshapes packet timing end-to-end with an LSTM so that attack functionality is untouched, while FENCE~\cite{chernikova2022fence}, the unified CPGD/MoEvA2 framework of Simonetto~\emph{et al.}~\cite{simonetto2022unified} and A2PM~\cite{vitorino2022a2pm} generate feasible examples that respect feature dependencies. Jmila and Khedher~\cite{jmila2022comparative}, Roshan~\emph{et al.}~\cite{roshan2024untargeted} and Sharma and Chen~\cite{sharma2024systematic} benchmark white-box and black-box attacks across many NIDS models; and ETA~\cite{zhang2025eta} builds explainable, transfer-based black-box examples that carry over between neural and tree-based detectors.
+
+\textbf{Detection-based defences.} TAD~\cite{debicha2023tad} fuses multiple transfer-learned detectors, and DLL-IDS~\cite{yuan2024simple} routes inputs flagged by a local-intrinsic-dimensionality detector to a classical ML model, exploiting the low transferability between deep and classical detectors. Awad~\emph{et al.}~\cite{awad2025ensemble} combine training-time defences (including adversarial training and label smoothing) with inference-time defences in one ensemble framework.
+
+\textbf{Adversarial-training defences.} Vitorino~\emph{et al.}~\cite{vitorino2023realism} analyse robustness with realistic, constrained A2PM examples on IoT traffic and use them for adversarial training of tree ensembles; Alahmed~\emph{et al.}~\cite{alahmed2022blackbox} use GAN-based adversarial training to mitigate black-box attacks on a random-forest IDS; Sauka~\emph{et al.}~\cite{sauka2022robust} combine adversarial robustness with explainability; Heydari and Nyarko~\cite{heydari2025advnn} show that an adversarially trained network outperforms RF, NN and Transformer NIDS under PGD, FGSM and transfer attacks on UNSW-NB15; Wang and Yan~\cite{wang2025auxatwgan} train an auxiliary WGAN on mixed FGSM/PGD/C\&W samples; STS-AT~\cite{zhu2026stsat} couples structured tensor encoding of raw traffic with adversarial training; and PPATF~\cite{han2025ppatf} combines adversarial transfer learning with differential privacy for lightweight models. Dyrmishi~\emph{et al.}~\cite{dyrmishi2023empirical} find that hardening with unrealistic examples is sometimes, but not always, as effective as realistic hardening.
+
+\textbf{Research gap.} Adversarial-training work for NIDS largely (i) perturbs benign and malicious samples alike, although benign traffic is never adversarially manipulated in an evasion scenario, (ii) ignores the class-specific functional features that an attacker must preserve, and (iii) reports robustness only against unconstrained attacks, which over-states the threat and hides the clean-accuracy and false-alarm cost of hardening. ACAT targets precisely this gap.
+
+\begin{table*}[t]
+\centering
+\caption{Summary of the reviewed literature (2022--2026). AT = adversarial training.}
+\label{tab:lit}
+\scriptsize
+\renewcommand{\arraystretch}{1.08}
+\begin{tabular}{@{}p{0.7cm}p{0.65cm}p{2.2cm}p{5.9cm}p{6.35cm}@{}}
+\toprule
+Ref. & Year & Type & Approach & Relevance / limitation w.r.t. this work \\
+\midrule
+\cite{apruzzese2022modeling} & 2022 & Threat modelling & Realistic, limited-knowledge adversaries for ML-NIDS & Motivates realistic threat models; no AT method \\
+\cite{lin2022idsgan} & 2022 & Attack (GAN) & WGAN rewrites non-functional NSL-KDD features & Source of functional-feature groups used in ACAT-FP \\
+\cite{sheatsley2022adversarial} & 2022 & Attack & Adversarial examples under NIDS domain constraints & Constraints alone do not ensure robustness \\
+\cite{wang2023commsurvey} & 2023 & Survey & Attacks/defences for ML-empowered networks & Broad; not NIDS-specific constraints \\
+\cite{debicha2023tad} & 2023 & Detection & Transfer-learning multi-detector fusion & Detection, not hardening \\
+\cite{jmila2022comparative} & 2022 & Benchmark & Comparative study of attacks/defences on ML NIDS & Unconstrained attacks \\
+\cite{alotaibi2023survey} & 2023 & Survey & AML attacks against IDS and defences & Broad taxonomy \\
+\cite{vitorino2022a2pm} & 2022 & Attack + AT & Adaptative perturbation patterns (realistic, gray-box) & Realistic AT; different datasets \\
+\cite{vitorino2023sok} & 2023 & SoK & Properties of realistic adversarial flows & Defines realism requirements we adopt \\
+\cite{debicha2023advbot} & 2023 & Attack + defence & Realistic black-box botnet evasion (Adv-Bot) & Feasibility under traffic constraints \\
+\cite{zhang2025eta} & 2025 & Attack & ETA explainable transfer-based black-box attack & Motivates transfer evaluation \\
+\cite{yuan2024simple} & 2024 & Detection + fusion & LID detector + DL/ML fusion (DLL-IDS) & Complementary to AT \\
+\cite{sharon2022tantra} & 2022 & Attack & TANTRA timing-based traffic reshaping & Packet-level, functionality preserved \\
+\cite{simonetto2022unified} & 2022 & Attack + AT & CPGD / MoEvA2 constrained attacks & Constrained AT in other domains \\
+\cite{dyrmishi2023empirical} & 2023 & Empirical & Unrealistic vs realistic hardening & Mixed transfer of unrealistic AT \\
+\cite{chernikova2022fence} & 2022 & Attack + AT & FENCE feasible evasion with feature dependencies & Network/domain data; iterative attack \\
+\cite{mccarthy2022functionality} & 2022 & Survey & Functionality-preserving AML & Conceptual basis for FP constraints \\
+\cite{sauka2022robust} & 2022 & AT + XAI & Adversarially robust and explainable DL NIDS & Unconstrained perturbations \\
+\cite{roshan2024untargeted} & 2024 & Attack + defence & White-box attacks, heuristic defences in real-time NIDS & Heuristic defences \\
+\cite{khazane2024holistic} & 2024 & Survey & AML in IoT networks & IoT focus \\
+\cite{ennaji2025challenges} & 2025 & Survey & Adversarial challenges and prospects for NIDS & Evasion focus; open problems \\
+\cite{vitorino2023realism} & 2023 & Realistic AT & A2PM-based robustness analysis, IoT & Tree models; IoT datasets \\
+\cite{wang2025auxatwgan} & 2025 & AT + GAN & Auxiliary WGAN trained on mixed adversarial samples & Image-style encoding of flows \\
+\cite{heydari2025advnn} & 2025 & AT & Adversarially trained NN vs RF/NN/Transformer & Unconstrained PGD/FGSM \\
+\cite{zhu2026stsat} & 2026 & AT & Structured-tensor encoding + CNN-LSTM + AT & Raw-traffic representation \\
+\cite{alahmed2022blackbox} & 2022 & AT (GAN) & GAN-based AT vs black-box attacks on RF IDS & Classical model only \\
+\cite{han2025ppatf} & 2025 & AT + privacy & Privacy-preserving adversarial training (DP) & Lightweight GBDT models \\
+\cite{winanto2026slr} & 2026 & SLR & PRISMA review of 216 studies & Identifies evaluation gaps \\
+\cite{sharma2024systematic} & 2024 & Benchmark & White/black-box attacks on nine ML NIDS & Attack only \\
+\cite{awad2025ensemble} & 2025 & Ensemble defence & AT + label smoothing + inference defences & Complex multi-stage pipeline \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%==========================================================================
+\section{Proposed Method: Asymmetric Curriculum Adversarial Training}
+%==========================================================================
+\subsection{Asymmetric perturbation sets}
+Symmetric adversarial training (Eq.~\eqref{eq:minmax}) perturbs every flow. In an evasion scenario, however, benign traffic is generated by legitimate users and is not adversarially optimised; hardening the decision boundary around benign points spends model capacity on a threat that does not exist and, as our experiments show, pushes the boundary into the regions occupied by rare attack classes. ACAT therefore uses a \emph{per-sample} perturbation set that is empty for benign flows. We study two instances: \textbf{ACAT} perturbs all features of malicious flows within the $L_\infty$ ball, and \textbf{ACAT-FP} additionally enforces functionality preservation.
+
+\subsection{Functionality-preserving perturbation set (ACAT-FP)}
+Let $g(j)$ denote the original NSL-KDD feature from which encoded column $j$ is derived and $c(\mathbf{x})\in\{\text{DoS},\text{Probe},\text{R2L},\text{U2R}\}$ the attack class of a malicious flow. We define a binary mask $\mathbf{m}(\mathbf{x},y)\in\{0,1\}^d$:
+\begin{equation}
+m_j=\begin{cases}
+1 & \text{if } y=1,\; g(j)\notin\mathcal{C}\cup\mathcal{B}\cup\mathcal{F}_{c(\mathbf{x})},\\
+0 & \text{otherwise},
+\end{cases}
+\end{equation}
+where $\mathcal{C}$ are the categorical features (protocol, service, flag), $\mathcal{B}$ the binary flags, and $\mathcal{F}_{c}$ the functional features of class $c$ (Section~II-D). Benign flows receive $\mathbf{m}=\mathbf{0}$, because in an evasion scenario the adversary controls only its own malicious traffic. The functionality-preserving perturbation set is
+\begin{equation}
+\Delta_{\mathrm{FP}}(\mathbf{x},y)=\{\boldsymbol\delta:\|\boldsymbol\delta\|_\infty\le\epsilon,\;\boldsymbol\delta=\mathbf{m}\odot\boldsymbol\delta,\;\mathbf{x}+\boldsymbol\delta\in[0,1]^d\}.
+\end{equation}
+Of the 122 encoded features, 32 are globally mutable; after removing functional features, 18 remain mutable for DoS, 8 for Probe and 19 for R2L/U2R.
+
+\subsection{Constrained PGD}
+For ACAT the mask is simply $m_j=\mathbb{1}[y=1]$ for all $j$. Projection onto $\Delta_{\mathrm{FP}}$ is separable: multiply by $\mathbf{m}$, clip to $[-\epsilon,\epsilon]$ and clip $\mathbf{x}+\boldsymbol\delta$ to $[0,1]$. Hence the constrained attack (FP-PGD) is Eq.~\eqref{eq:pgd} with $\Pi_{\Delta_{\mathrm{FP}}}$ and costs no more than standard PGD.
+
+\subsection{Training objective and curriculum}
+Both variants minimise
+\begin{equation}
+\mathcal{J}(\theta)=\tfrac12\,\mathbb{E}\big[\mathcal{L}(f_\theta(\mathbf{x}),y)\big]+\tfrac12\,\mathbb{E}\Big[\max_{\boldsymbol\delta\in\Delta_{\mathrm{FP}}^{(\epsilon_t)}}\mathcal{L}(f_\theta(\mathbf{x}+\boldsymbol\delta),y)\Big],
+\end{equation}
+where the clean term protects benign-traffic accuracy (and thus the false-alarm rate) and the budget follows a linear curriculum $\epsilon_t=\epsilon\cdot\min\{1,\,(t{+}1)/\lceil\rho T\rceil\}$ over epochs $t=0,\dots,T{-}1$ with $\rho=0.5$. The curriculum lets the network first learn the clean decision boundary before it is exposed to full-strength perturbations, which is known to stabilise adversarial training. Algorithm~\ref{alg:fpat} summarises the procedure.
+
+\begin{algorithm}[t]
+\caption{ACAT / ACAT-FP: asymmetric curriculum adversarial training}
+\label{alg:fpat}
+\begin{algorithmic}[1]
+\REQUIRE data $\mathcal{D}$, masks $\mathbf{m}(\cdot)$, budget $\epsilon$, PGD steps $K$, epochs $T$, ramp $\rho$
+\FOR{$t=0$ \TO $T-1$}
+  \STATE $\epsilon_t\leftarrow\epsilon\cdot\min\{1,(t+1)/\lceil\rho T\rceil\}$;\quad $\alpha\leftarrow2.5\,\epsilon_t/K$
+  \FOR{each mini-batch $(\mathbf{X},\mathbf{y})$}
+    \STATE $\mathbf{M}\leftarrow\mathbf{m}(\mathbf{X},\mathbf{y})$ \COMMENT{zero rows for benign flows}
+    \STATE $\boldsymbol\delta\leftarrow\Pi_{\Delta_{\mathrm{FP}}}(\mathcal{U}(-\epsilon_t,\epsilon_t))$
+    \FOR{$k=1$ \TO $K$}
+      \STATE $\boldsymbol\delta\leftarrow\Pi_{\Delta_{\mathrm{FP}}}\big(\boldsymbol\delta+\alpha\,\mathrm{sign}(\nabla_{\boldsymbol\delta}\mathcal{L}(f_\theta(\mathbf{X}+\boldsymbol\delta),\mathbf{y}))\big)$
+    \ENDFOR
+    \STATE $\theta\leftarrow\theta-\eta\nabla_\theta\big[\tfrac12\mathcal{L}(f_\theta(\mathbf{X}),\mathbf{y})+\tfrac12\mathcal{L}(f_\theta(\mathbf{X}+\boldsymbol\delta),\mathbf{y})\big]$
+  \ENDFOR
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Complexity.} Per mini-batch ACAT needs $K{+}2$ forward/backward passes (one more than PGD-AT because of the clean term); the mask is pre-computed once per dataset.
+
+%==========================================================================
+\section{Experimental Setup}
+%==========================================================================
+\textbf{Dataset.} We use NSL-KDD~\cite{tavallaee2009nslkdd} with the official split: KDDTrain+ (125{,}973 flows, 46.5\% malicious) for training and KDDTest+ (22{,}544 flows, 56.9\% malicious) for testing. The test set contains attack types absent from training and is therefore a demanding generalisation benchmark; its class counts are Normal 9{,}711, DoS 7{,}460, R2L 2{,}885, Probe 2{,}421 and U2R 67. The three categorical features are one-hot encoded and the 38 numeric features are transformed with $\log(1+x)$ and min--max scaled using training statistics, giving $d=122$ features in $[0,1]$.
+
+\textbf{Detectors.} All neural detectors share an MLP with layers 122--256--128--2, ReLU and dropout 0.2, trained for 15 epochs with Adam (learning rate $10^{-3}$, weight decay $10^{-4}$, batch 512). Training strategies: standard training (STD); FGSM-AT with random start and step $1.25\epsilon$~\cite{wong2020fast}; PGD-AT~\cite{madry2018pgd}; TRADES with $\beta=6$~\cite{zhang2019trades}; ACAT; ACAT-FP; and ACAT-FP without curriculum. All adversarial methods use $\epsilon=0.1$ and $K=5$ PGD steps ($\alpha=2.5\epsilon/K$) during training. Logistic regression and a 200-tree random forest are classical baselines.
+
+\textbf{Attacks.} White-box FGSM and PGD-20 at $\epsilon\in\{0.02,0.05,0.1,0.2\}$ on all test flows (\emph{unconstrained}); PGD-50 with two random restarts as a gradient-masking check; \emph{FP-PGD}, the functionality-preserving evasion of Section~IV applied to malicious flows only; and black-box transfer attacks (unconstrained and FP-constrained, $\epsilon=0.1$) crafted on an independently trained 512--256 surrogate MLP, which also lets us attack the non-differentiable baselines.
+
+\textbf{Protocol and implementation.} Every configuration is run with three seeds and reported as mean$\pm$std. Code is written in PyTorch and executed on a Google Colab CPU runtime; the complete run took 2{,}859\,s. Following the reference implementations, our FGSM and PGD were validated against IBM ART~\cite{nicolae2018art} (Table~\ref{tab:art}): FGSM accuracies are identical to four decimals and PGD-20 accuracies differ by at most 0.29 percentage points (pp), a difference attributable to the random start.
+
+\begin{table}[t]\centering
+\caption{Implementation check against IBM ART (accuracy on KDDTest+, \%).}
+\label{tab:art}\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcccc@{}}\toprule
+ & & \multicolumn{2}{c}{FGSM} & \multicolumn{2}{c}{PGD-20} \\ \cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Model & $\epsilon$ & Ours & ART & Ours & ART \\ \midrule
+STD    & 0.05 & 64.67 & 64.67 & 62.46 & 62.46 \\
+STD    & 0.10 & 27.75 & 27.75 & 23.34 & 23.32 \\
+STD    & 0.20 & 0.02  & 0.02  & 0.01  & 0.01  \\
+PGD-AT & 0.05 & 73.78 & 73.78 & 73.47 & 73.47 \\
+PGD-AT & 0.10 & 71.49 & 71.49 & 71.11 & 71.12 \\
+PGD-AT & 0.20 & 69.16 & 69.16 & 63.87 & 64.15 \\
+\bottomrule\end{tabular}\end{table}
+
+%==========================================================================
+\section{Results and Discussion}
+%==========================================================================
+\begin{table*}[t]\centering
+\caption{Clean performance on KDDTest+ (mean{\tiny$\pm$std} over 3 seeds, \%). Best in bold.}
+\label{tab:clean}\footnotesize
+\begin{tabular}{@{}lccccccc@{}}\toprule
+Model & Accuracy & Precision & DR & F1 & FAR $\downarrow$ & ROC-AUC & Train time (s) \\ \midrule
+Logistic Reg. & 74.36{\tiny $\pm$0.00} & 91.20{\tiny $\pm$0.00} & 60.83{\tiny $\pm$0.00} & 72.98{\tiny $\pm$0.00} & 7.75{\tiny $\pm$0.00} & 77.66{\tiny $\pm$0.00} & 3{\tiny $\pm$0} \\
+Random Forest & 77.36{\tiny $\pm$0.49} & \textbf{96.88}{\tiny $\pm$0.09} & 62.22{\tiny $\pm$0.82} & 75.78{\tiny $\pm$0.64} & \textbf{2.65}{\tiny $\pm$0.05} & \textbf{96.11}{\tiny $\pm$0.16} & 15{\tiny $\pm$0} \\ \midrule
+MLP (standard) & 79.27{\tiny $\pm$0.58} & 92.51{\tiny $\pm$0.13} & 69.19{\tiny $\pm$1.22} & 79.16{\tiny $\pm$0.75} & 7.40{\tiny $\pm$0.27} & 94.32{\tiny $\pm$0.37} & 27{\tiny $\pm$0} \\
+FGSM-AT & 77.76{\tiny $\pm$0.55} & 92.51{\tiny $\pm$0.08} & 66.30{\tiny $\pm$0.99} & 77.24{\tiny $\pm$0.70} & 7.10{\tiny $\pm$0.05} & 94.82{\tiny $\pm$0.16} & 44{\tiny $\pm$1} \\
+PGD-AT & 78.07{\tiny $\pm$0.48} & 92.47{\tiny $\pm$0.07} & 66.93{\tiny $\pm$0.87} & 77.65{\tiny $\pm$0.61} & 7.20{\tiny $\pm$0.05} & 94.75{\tiny $\pm$0.07} & 82{\tiny $\pm$2} \\
+TRADES & 74.32{\tiny $\pm$1.19} & 91.47{\tiny $\pm$0.17} & 60.53{\tiny $\pm$2.16} & 72.84{\tiny $\pm$1.61} & 7.45{\tiny $\pm$0.11} & 91.89{\tiny $\pm$1.63} & 106{\tiny $\pm$2} \\
+\textbf{ACAT (ours)} & \textbf{80.51}{\tiny $\pm$0.49} & 92.45{\tiny $\pm$0.05} & \textbf{71.62}{\tiny $\pm$0.99} & \textbf{80.71}{\tiny $\pm$0.60} & 7.73{\tiny $\pm$0.17} & 95.22{\tiny $\pm$0.09} & 108{\tiny $\pm$3} \\
+ACAT-FP (ours) & 79.17{\tiny $\pm$0.96} & 92.35{\tiny $\pm$0.09} & 69.13{\tiny $\pm$1.84} & 79.06{\tiny $\pm$1.19} & 7.57{\tiny $\pm$0.24} & 94.82{\tiny $\pm$0.30} & 106{\tiny $\pm$1} \\
+ACAT-FP w/o curriculum & 79.39{\tiny $\pm$1.03} & 92.46{\tiny $\pm$0.04} & 69.46{\tiny $\pm$1.96} & 79.32{\tiny $\pm$1.27} & 7.48{\tiny $\pm$0.20} & 94.89{\tiny $\pm$0.29} & 107{\tiny $\pm$1} \\
+\bottomrule\end{tabular}\end{table*}
+
+\begin{table*}[t]\centering
+\caption{White-box robustness of the MLP detectors at $\epsilon=0.1$ (\%, mean{\tiny$\pm$std}, 3 seeds). Left: unconstrained attacks on all test flows (accuracy). Right: functionality-preserving evasion (FP-PGD) on malicious flows (detection rate; evasion rate = detected flows that become undetected).}
+\label{tab:robust}\footnotesize\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lcccc|cccc@{}}\toprule
+ & \multicolumn{4}{c|}{Accuracy, unconstrained} & \multicolumn{4}{c}{Detection rate on malicious flows, FP-constrained} \\
+Model & Clean & FGSM & PGD-20 & PGD-50$\times$2 & Clean & FP-PGD-20 & FP-PGD-50$\times$2 & Evasion $\downarrow$ \\ \midrule
+MLP (standard) & 79.27{\tiny $\pm$0.58} & 24.88{\tiny $\pm$2.52} & 19.94{\tiny $\pm$2.67} & 19.79{\tiny $\pm$2.75} & 69.19{\tiny $\pm$1.22} & 63.61{\tiny $\pm$2.73} & 63.60{\tiny $\pm$2.73} & 8.07{\tiny $\pm$3.31} \\
+FGSM-AT & 77.76{\tiny $\pm$0.55} & 72.71{\tiny $\pm$1.33} & 71.44{\tiny $\pm$0.27} & 71.21{\tiny $\pm$0.35} & 66.30{\tiny $\pm$0.99} & 65.26{\tiny $\pm$0.55} & 65.26{\tiny $\pm$0.55} & 1.56{\tiny $\pm$0.71} \\
+PGD-AT & 78.07{\tiny $\pm$0.48} & \textbf{74.17}{\tiny $\pm$0.41} & \textbf{72.80}{\tiny $\pm$0.28} & \textbf{72.71}{\tiny $\pm$0.23} & 66.93{\tiny $\pm$0.87} & 65.99{\tiny $\pm$0.71} & 65.98{\tiny $\pm$0.71} & \textbf{1.41}{\tiny $\pm$0.28} \\
+TRADES & 74.32{\tiny $\pm$1.19} & 71.43{\tiny $\pm$0.09} & 71.29{\tiny $\pm$0.06} & 71.28{\tiny $\pm$0.06} & 60.53{\tiny $\pm$2.16} & 59.24{\tiny $\pm$1.33} & 59.24{\tiny $\pm$1.33} & 2.09{\tiny $\pm$1.27} \\ \midrule
+\textbf{ACAT (ours)} & \textbf{80.51}{\tiny $\pm$0.49} & 37.44{\tiny $\pm$0.28} & 37.24{\tiny $\pm$0.36} & 37.19{\tiny $\pm$0.38} & \textbf{71.62}{\tiny $\pm$0.99} & \textbf{69.66}{\tiny $\pm$0.37} & \textbf{69.65}{\tiny $\pm$0.38} & 2.73{\tiny $\pm$0.84} \\
+ACAT-FP (ours) & 79.17{\tiny $\pm$0.96} & 27.65{\tiny $\pm$1.12} & 23.18{\tiny $\pm$2.63} & 22.80{\tiny $\pm$2.89} & 69.13{\tiny $\pm$1.84} & 67.38{\tiny $\pm$1.91} & 67.37{\tiny $\pm$1.91} & 2.53{\tiny $\pm$0.75} \\
+ACAT-FP w/o curriculum & 79.39{\tiny $\pm$1.03} & 28.25{\tiny $\pm$0.46} & 23.46{\tiny $\pm$1.65} & 23.19{\tiny $\pm$1.80} & 69.46{\tiny $\pm$1.96} & 67.47{\tiny $\pm$2.20} & 67.46{\tiny $\pm$2.20} & 2.88{\tiny $\pm$0.47} \\
+\bottomrule\end{tabular}\end{table*}
+
+\begin{table}[t]\centering
+\caption{Black-box transfer attacks from an independent surrogate MLP (512-256) and decomposition of white-box unconstrained PGD-20, $\epsilon=0.1$ (\%). DR = detection rate on malicious flows; FAR = false-alarm rate on benign flows.}
+\label{tab:transfer}\scriptsize\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lccccc@{}}\toprule
+ & \multicolumn{3}{c}{Black-box transfer} & \multicolumn{2}{c}{White-box PGD-20} \\ \cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Model & Acc. & DR & FP-DR & DR & FAR \\ \midrule
+Logistic Reg. & 13.8 & 23.4 & 57.9 & -- & -- \\
+Random Forest & 64.3 & 43.1 & 56.7 & -- & -- \\ \midrule
+MLP (standard) & 22.2 & 36.0 & 63.9 & 33.6 & 98.1 \\
+FGSM-AT & 73.9 & 60.1 & 65.5 & 56.0 & 8.2 \\
+PGD-AT & \textbf{75.7} & 63.4 & 66.2 & 58.4 & 8.1 \\
+TRADES & 71.8 & 56.3 & 59.5 & 55.4 & \textbf{7.8} \\
+\textbf{ACAT (ours)} & 44.8 & \textbf{78.6} & \textbf{70.6} & \textbf{65.4} & 100.0 \\
+ACAT-FP (ours) & 27.1 & 41.2 & 68.0 & 37.4 & 95.7 \\
+\bottomrule\end{tabular}\end{table}
+
+\begin{table}[t]\centering
+\caption{Per-category detection rate (\%) on clean flows / under FP-PGD-20 ($\epsilon=0.1$), mean of 3 seeds. Test counts: DoS 7460, Probe 2421, R2L 2885, U2R 67.}
+\label{tab:cat}\scriptsize\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}lcccc@{}}\toprule
+Model & DoS & Probe & R2L & U2R \\ \midrule
+MLP (standard) & 86.6 / 81.2 & 82.7 / 81.9 & 13.5 / 3.8 & 38.8 / 19.4 \\
+FGSM-AT & 85.5 / 84.0 & 87.1 / 87.0 & 0.7 / 0.1 & 0.0 / 0.0 \\
+PGD-AT & 86.1 / 84.6 & 88.8 / 88.8 & 0.6 / 0.2 & 0.0 / 0.0 \\
+TRADES & 75.5 / 73.8 & 86.3 / 86.2 & 1.6 / 0.4 & 0.0 / 0.0 \\
+\textbf{ACAT (ours)} & 87.4 / 86.0 & 95.1 / 95.1 & 11.9 / 6.9 & 43.3 / 37.8 \\
+ACAT-FP (ours) & 86.8 / 85.3 & 85.6 / 85.6 & 10.4 / 6.6 & 40.8 / 33.3 \\
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\columnwidth, height=5.0cm, xlabel={$\epsilon$ ($L_\infty$)}, ylabel={Accuracy (\%)},
+ grid=major, grid style={gray!25}, tick label style={font=\scriptsize}, label style={font=\footnotesize},
+ xtick={0,0.05,0.1,0.15,0.2}, xticklabel style={/pgf/number format/fixed, /pgf/number format/precision=2},
+ legend columns=3, legend style={font=\tiny, at={(0.5,-0.30)}, anchor=north, draw=none}, legend cell align=left]
+\addplot[black, mark=o] coordinates {(0,79.27) (0.02,75.47) (0.05,59.79) (0.1,19.94) (0.2,0.00)};
+\addlegendentry{STD}
+\addplot[blue, mark=square] coordinates {(0,77.76) (0.02,77.17) (0.05,76.09) (0.1,71.44) (0.2,34.04)};
+\addlegendentry{FGSM-AT}
+\addplot[red, mark=triangle] coordinates {(0,78.07) (0.02,77.62) (0.05,76.64) (0.1,72.80) (0.2,35.65)};
+\addlegendentry{PGD-AT}
+\addplot[orange, mark=diamond] coordinates {(0,74.32) (0.02,73.25) (0.05,72.30) (0.1,71.29) (0.2,67.39)};
+\addlegendentry{TRADES}
+\addplot[violet, very thick, mark=pentagon*] coordinates {(0,80.51) (0.02,78.01) (0.05,39.73) (0.1,37.24) (0.2,30.74)};
+\addlegendentry{ACAT}
+\addplot[teal, mark=*] coordinates {(0,79.17) (0.02,75.66) (0.05,60.17) (0.1,23.18) (0.2,0.01)};
+\addlegendentry{ACAT-FP}
+\addplot[teal, dashed, mark=x] coordinates {(0,79.39) (0.02,76.15) (0.05,58.46) (0.1,23.46) (0.2,0.01)};
+\addlegendentry{ACAT-FP w/o curr.}
+\end{axis}\end{tikzpicture}
+\caption{Accuracy under white-box unconstrained PGD-20 versus perturbation budget (mean of 3 seeds).}
+\label{fig:pgd}
+\end{figure}
+
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\columnwidth, height=5.0cm, xlabel={$\epsilon$ ($L_\infty$)}, ylabel={Detection rate (\%)},
+ grid=major, grid style={gray!25}, tick label style={font=\scriptsize}, label style={font=\footnotesize},
+ xtick={0,0.05,0.1,0.15,0.2}, xticklabel style={/pgf/number format/fixed, /pgf/number format/precision=2},
+ legend columns=3, legend style={font=\tiny, at={(0.5,-0.30)}, anchor=north, draw=none}, legend cell align=left]
+\addplot[black, mark=o] coordinates {(0,69.19) (0.02,68.34) (0.05,66.53) (0.1,63.61) (0.2,57.60)};
+\addlegendentry{STD}
+\addplot[blue, mark=square] coordinates {(0,66.30) (0.02,66.07) (0.05,65.82) (0.1,65.26) (0.2,63.06)};
+\addlegendentry{FGSM-AT}
+\addplot[red, mark=triangle] coordinates {(0,66.93) (0.02,66.74) (0.05,66.53) (0.1,65.99) (0.2,63.45)};
+\addlegendentry{PGD-AT}
+\addplot[orange, mark=diamond] coordinates {(0,60.53) (0.02,60.14) (0.05,59.77) (0.1,59.24) (0.2,58.27)};
+\addlegendentry{TRADES}
+\addplot[violet, very thick, mark=pentagon*] coordinates {(0,71.62) (0.02,71.24) (0.05,70.67) (0.1,69.66) (0.2,68.02)};
+\addlegendentry{ACAT}
+\addplot[teal, mark=*] coordinates {(0,69.13) (0.02,68.78) (0.05,68.30) (0.1,67.38) (0.2,64.86)};
+\addlegendentry{ACAT-FP}
+\addplot[teal, dashed, mark=x] coordinates {(0,69.46) (0.02,68.97) (0.05,68.30) (0.1,67.47) (0.2,65.60)};
+\addlegendentry{ACAT-FP w/o curr.}
+\end{axis}\end{tikzpicture}
+\caption{Detection rate of malicious flows under functionality-preserving PGD-20 evasion versus budget (mean of 3 seeds).}
+\label{fig:fp}
+\end{figure}
+
+\subsection{Clean performance}
+Table~\ref{tab:clean} shows the familiar price of symmetric adversarial training: relative to STD, PGD-AT and FGSM-AT lose 1.2--1.5 pp of accuracy and 2.3--2.9 pp of detection rate, and TRADES loses 5.0 pp of accuracy and 8.7 pp of DR. ACAT reverses this trend. It obtains the best accuracy (80.51\%), DR (71.62\%) and F1 (80.71\%) of all detectors, improving on PGD-AT by 2.44 pp accuracy and 3.06 pp F1 (paired $t$-test over seeds, $p=0.013$ for both) and even on STD by 1.24 pp ($p=0.004$). The cost is a FAR of 7.73\% versus 7.20\% for PGD-AT. The random forest has the highest precision and lowest FAR but a much lower DR, a known effect of the distribution shift in KDDTest+.
+
+\subsection{Unconstrained white-box robustness}
+Under unconstrained attacks on \emph{all} flows (Table~\ref{tab:robust}, left; Fig.~\ref{fig:pgd}), PGD-AT is the most robust model (72.80\% under PGD-20), with FGSM-AT and TRADES close behind, whereas STD collapses to 19.94\%. PGD-50 with restarts lowers every result by less than 0.5 pp, so the robustness of the adversarially trained models is not an artefact of gradient masking. ACAT reaches only 37.24\%. Table~\ref{tab:transfer} explains why: on \emph{malicious} flows ACAT keeps the highest detection rate under white-box PGD (65.4\% vs 58.4\% for PGD-AT), but perturbed \emph{benign} flows are all flagged as attacks (FAR 100\%). Because ACAT never trains on perturbed benign traffic, an adversary who can manipulate legitimate traffic can trigger false alarms; that is a flooding threat against analysts rather than an evasion of the detector, and it is the main limitation of the asymmetric design.
+
+\subsection{Realistic, functionality-preserving evasion}
+When the adversary is limited to its own malicious flows and to non-functional features (Table~\ref{tab:robust}, right; Fig.~\ref{fig:fp}), all detectors are far harder to evade: even STD loses only 5.6 pp of DR at $\epsilon=0.1$, which confirms that unconstrained benchmarks overstate the realistic threat~\cite{dyrmishi2023empirical,vitorino2023sok}. Here ACAT is the most robust detector at every budget: 69.66\% DR at $\epsilon=0.1$ versus 65.99\% for PGD-AT ($+3.67$ pp, $p=0.008$) and 59.24\% for TRADES ($+10.42$ pp, $p=0.008$), and 68.02\% versus 63.45\% for PGD-AT and 57.60\% for STD at $\epsilon=0.2$ ($p=0.006$ and $p<0.001$). Symmetric methods have a lower \emph{evasion rate} (1.4--2.1\% vs 2.7\%) because they start from a lower clean DR: the extra flows that ACAT detects are partly near the boundary, but ACAT still detects more attacks after the attack than the others detect before it.
+
+\subsection{Black-box transfer attacks}
+Transferred examples (Table~\ref{tab:transfer}) destroy logistic regression (13.8\% accuracy) and STD (22.2\%) and degrade the random forest to 43.1\% DR. PGD-AT again has the best overall accuracy, but ACAT detects by far the most transferred malicious flows: 78.6\% DR versus 63.4\% for PGD-AT ($+15.3$ pp, $p=0.002$), and 70.6\% under FP-constrained transfer ($+4.4$ pp, $p=0.016$).
+
+\subsection{Per-category analysis}
+Table~\ref{tab:cat} reveals the strongest qualitative difference between the methods. FGSM-AT, PGD-AT and TRADES detect almost none of the rare R2L (0.6--1.6\%) and U2R (0\%) attacks, whereas STD detects 13.5\% and 38.8\%. Symmetric adversarial training pushes the margin around \emph{every} training point, and because R2L and U2R make up less than 1\% of the training data and resemble normal sessions, the enlarged benign margins absorb them. ACAT keeps U2R detection at 43.3\% (37.8\% under FP-PGD) and R2L at 11.9\%, and it also gives the best Probe detection (95.1\%). For a NIDS this matters a great deal: R2L and U2R are the most damaging intrusion categories, and a defence that silently trades them away for $L_\infty$ robustness is not acceptable in practice.
+
+\subsection{Ablation and significance}
+\textbf{Feature mask.} Contrary to our initial hypothesis, restricting training perturbations to non-functional features (ACAT-FP) does not help: compared with ACAT it lowers clean accuracy by 1.35 pp ($p=0.046$), FP-PGD DR by 2.28 pp (not significant, $p=0.13$) and transfer DR by 37.5 pp ($p=0.003$). Training against the full $L_\infty$ ball on malicious flows covers the constrained threat as a subset and generalises better to the transferred examples. The functionality-preserving view therefore remains essential for \emph{evaluation}, but not for training. \textbf{Curriculum.} Removing the curriculum from ACAT-FP changes all metrics by at most 0.33 pp, well within one standard deviation, so the curriculum has no measurable effect at this training length. \textbf{Per-sample significance.} McNemar tests on the seed-0 decisions confirm that even ACAT-FP makes significantly different and better decisions than PGD-AT (650 vs 212 discordant flows on clean data, $p=4.2\times10^{-50}$; 597 vs 223 under FP-PGD, $p=8.7\times10^{-39}$) and than STD under FP-PGD (484 vs 39, $p=5.8\times10^{-84}$).
+
+\textbf{Cost.} ACAT needs one extra forward--backward pass over PGD-AT for the clean term; with $K=5$ its training time is 108\,s versus 82\,s for PGD-AT and 106\,s for TRADES on a CPU, i.e., the method is practical for routine retraining.
+
+\subsection{Discussion}
+The results suggest a simple principle for hardening NIDS: \emph{match the adversarial training distribution to the threat model}. An evasion adversary moves malicious flows; it does not move benign ones. Symmetric training spends model capacity defending benign points, which costs clean accuracy and, more seriously, erases the rare attack classes. Asymmetric training spends the same budget where the adversary acts and improves clean accuracy, realistic robustness and transfer robustness together. If an operator must also defend against adversaries who can manipulate benign traffic, our numbers show the trade-off explicitly: PGD-AT then gives the better worst case, at a measurable cost in rare-attack detection.
+
+\subsection{Limitations and threats to validity}
+(i) NSL-KDD is an old, KDD'99-derived benchmark; the findings should be replicated on modern flow datasets such as CIC-IDS2017 and UNSW-NB15. (ii) Our functionality-preserving constraints follow IDSGAN's feature groups and treat count features as continuous; inter-feature dependencies (e.g., \texttt{srv\_count}$\le$\texttt{count}) are not enforced, so FP-PGD is still optimistic for the attacker. (iii) Because no GPU was available, models were trained for 15 epochs with 5-step PGD; longer training might change absolute numbers, although the ranking was consistent across all three seeds. (iv) ACAT is not robust to manipulation of benign traffic (FAR 100\% under unconstrained PGD); combining it with a detector of adversarial inputs~\cite{debicha2023tad,yuan2024simple} is a natural remedy. (v) Only an MLP detector was studied.
+
+%==========================================================================
+\section{Conclusion}
+%==========================================================================
+We compared adversarial training strategies for a deep network intrusion detector under unconstrained, functionality-preserving and black-box threat models, with an implementation validated against IBM ART. Symmetric methods (FGSM-AT, PGD-AT, TRADES) give the best worst-case accuracy against unconstrained attacks, but they lose clean accuracy and almost completely suppress detection of rare R2L and U2R intrusions. The proposed Asymmetric Curriculum Adversarial Training perturbs only malicious flows. It achieved the best clean accuracy (80.51\%), the best detection under realistic evasion (69.66\% at $\epsilon=0.1$) and under black-box transfer (78.6\%), and it preserved rare-attack detection, all with statistically significant gains over PGD-AT. The ablation showed that asymmetry, not the functional-feature mask or the curriculum, drives these gains, and it exposed the method's limitation: benign-traffic manipulation can still cause false alarms. Future work will (a) combine ACAT with adversarial-input detection to close the false-alarm gap, (b) enforce full inter-feature constraints during evaluation, and (c) validate on CIC-IDS2017 and UNSW-NB15 with tree-based and transformer detectors.
+
+\section*{Data and Code Availability}
+All code, the executed Colab notebook, logs and per-seed raw results are available at \url{https://github.com/BrianStone3105/Adversarial-Training-Robust-IDS}.
+
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
