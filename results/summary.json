@@ -1,0 +1,57 @@
+{
+ "dataset": {
+  "n_train": 125973,
+  "n_test": 22544,
+  "n_features": 122,
+  "train_attack_frac": 0.4654171925730117,
+  "test_attack_frac": 0.5692423704755145,
+  "n_globally_mutable": 32,
+  "mutable_DoS": 18,
+  "mutable_Probe": 8,
+  "mutable_R2L": 19,
+  "mutable_U2R": 19,
+  "train_counts": {
+   "Normal": 67343,
+   "DoS": 45927,
+   "Probe": 11656,
+   "R2L": 995,
+   "U2R": 52
+  },
+  "test_counts": {
+   "Normal": 9711,
+   "DoS": 7460,
+   "R2L": 2885,
+   "Probe": 2421,
+   "U2R": 67
+  }
+ },
+ "device": "cpu",
+ "args": {
+  "data": "data",
+  "out": "results",
+  "seeds": [
+   0,
+   1,
+   2
+  ],
+  "epochs": 15,
+  "eps": 0.1,
+  "eval_steps": 20,
+  "train_steps": 5,
+  "eps_list": [
+   0.02,
+   0.05,
+   0.1,
+   0.2
+  ],
+  "strong_steps": 50,
+  "strong_restarts": 2
+ },
+ "eps_list": [
+  0.02,
+  0.05,
+  0.1,
+  0.2
+ ],
+ "total_runtime_s": 2859.0151176452637
+}
